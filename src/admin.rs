@@ -4,6 +4,7 @@ use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 
+use crate::audit;
 use crate::body::{full, BoxedBody};
 use crate::proxy::ReqCtx;
 use crate::util::ct_eq;
@@ -21,6 +22,12 @@ use crate::waf::Manager;
 pub async fn handle(req: Request<Incoming>, ctx: ReqCtx, manager: Arc<Manager>) -> Response<BoxedBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    // Strip port and IPv6 brackets so the stored IP is clean ("1.2.3.4" not "[::1]:12345").
+    let remote_ip = ctx
+        .remote_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']').to_string())
+        .unwrap_or_else(|| ctx.remote_addr.clone());
 
     // Dashboard page — served without a server-side auth check so the browser
     // can load it; the JS layer handles login and stores the token in sessionStorage.
@@ -91,27 +98,34 @@ pub async fn handle(req: Request<Incoming>, ctx: ReqCtx, manager: Arc<Manager>) 
         ("POST", "/ddos-proxy/admin/block") => match read_block_req(req).await {
             Some((ip, host)) => {
                 manager.manual_block(&ip, &host);
+                audit::record(&remote_ip, "POST", "/admin/block", 200, format!("blocked {ip}|{host}"));
                 json(StatusCode::OK, r#"{"ok":true}"#)
             }
-            None => json(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"expected JSON {\"ip\":\"...\",\"host\":\"...\"}"}"#,
-            ),
+            None => {
+                audit::record(&remote_ip, "POST", "/admin/block", 400, "bad request body");
+                json(
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"expected JSON {\"ip\":\"...\",\"host\":\"...\"}"}"#,
+                )
+            }
         },
 
         // Clear every tracked IP state.
         ("DELETE", "/ddos-proxy/admin/states") => {
             let cleared = manager.clear_states();
+            audit::record(&remote_ip, "DELETE", "/admin/states", 200, format!("cleared {cleared} states"));
             json(StatusCode::OK, &format!(r#"{{"ok":true,"cleared":{cleared}}}"#))
         }
 
         // Force the mitigation window on / off.
         ("POST", "/ddos-proxy/admin/mitigation") => {
             manager.set_mitigation(true);
+            audit::record(&remote_ip, "POST", "/admin/mitigation", 200, "mitigation enabled");
             json(StatusCode::OK, r#"{"ok":true,"mitigation":true}"#)
         }
         ("DELETE", "/ddos-proxy/admin/mitigation") => {
             manager.set_mitigation(false);
+            audit::record(&remote_ip, "DELETE", "/admin/mitigation", 200, "mitigation disabled");
             json(StatusCode::OK, r#"{"ok":true,"mitigation":false}"#)
         }
 
@@ -128,6 +142,8 @@ pub async fn handle(req: Request<Incoming>, ctx: ReqCtx, manager: Arc<Manager>) 
         }
         (m @ ("POST" | "DELETE"), p @ ("/ddos-proxy/admin/denylist" | "/ddos-proxy/admin/trustlist")) => {
             let deny = p.ends_with("denylist");
+            let list_name = if deny { "denylist" } else { "trustlist" };
+            let audit_path = format!("/admin/{list_name}");
             match read_entry_req(req).await {
                 Some(entry) => {
                     let ok = if m == "POST" {
@@ -136,25 +152,37 @@ pub async fn handle(req: Request<Incoming>, ctx: ReqCtx, manager: Arc<Manager>) 
                         manager.remove_dyn_ip(deny, &entry)
                     };
                     if ok {
+                        let verb = if m == "POST" { "added" } else { "removed" };
+                        audit::record(&remote_ip, m, &audit_path, 200, format!("{verb} {entry} from {list_name}"));
                         json(StatusCode::OK, r#"{"ok":true}"#)
                     } else {
+                        audit::record(&remote_ip, m, &audit_path, 400, format!("invalid entry: {entry}"));
                         json(
                             StatusCode::BAD_REQUEST,
                             r#"{"error":"invalid or unknown IP/CIDR entry"}"#,
                         )
                     }
                 }
-                None => json(
-                    StatusCode::BAD_REQUEST,
-                    r#"{"error":"expected JSON {\"entry\":\"1.2.3.4/32\"}"}"#,
-                ),
+                None => {
+                    audit::record(&remote_ip, m, &audit_path, 400, "bad request body");
+                    json(
+                        StatusCode::BAD_REQUEST,
+                        r#"{"error":"expected JSON {\"entry\":\"1.2.3.4/32\"}"}"#,
+                    )
+                }
             }
         }
 
         // Wipe the disk cache.
         ("DELETE", "/ddos-proxy/admin/cache") => match manager.purge_cache() {
-            Some(removed) => json(StatusCode::OK, &format!(r#"{{"ok":true,"removed":{removed}}}"#)),
-            None => json(StatusCode::BAD_REQUEST, r#"{"error":"cache is disabled"}"#),
+            Some(removed) => {
+                audit::record(&remote_ip, "DELETE", "/admin/cache", 200, format!("purged {removed} cache entries"));
+                json(StatusCode::OK, &format!(r#"{{"ok":true,"removed":{removed}}}"#))
+            }
+            None => {
+                audit::record(&remote_ip, "DELETE", "/admin/cache", 400, "cache is disabled");
+                json(StatusCode::BAD_REQUEST, r#"{"error":"cache is disabled"}"#)
+            }
         },
 
         // Redacted view of the running configuration.
@@ -170,10 +198,12 @@ pub async fn handle(req: Request<Incoming>, ctx: ReqCtx, manager: Arc<Manager>) 
         }
         ("POST", "/ddos-proxy/admin/maintenance") => {
             manager.set_maintenance(true);
+            audit::record(&remote_ip, "POST", "/admin/maintenance", 200, "maintenance mode enabled");
             json(StatusCode::OK, r#"{"ok":true,"maintenance":true}"#)
         }
         ("DELETE", "/ddos-proxy/admin/maintenance") => {
             manager.set_maintenance(false);
+            audit::record(&remote_ip, "DELETE", "/admin/maintenance", 200, "maintenance mode disabled");
             json(StatusCode::OK, r#"{"ok":true,"maintenance":false}"#)
         }
 
@@ -181,13 +211,33 @@ pub async fn handle(req: Request<Incoming>, ctx: ReqCtx, manager: Arc<Manager>) 
         ("DELETE", "/ddos-proxy/admin/block") => match read_block_req(req).await {
             Some((ip, host)) => {
                 manager.manual_unblock(&ip, &host);
+                audit::record(&remote_ip, "DELETE", "/admin/block", 200, format!("unblocked {ip}|{host}"));
                 json(StatusCode::OK, r#"{"ok":true}"#)
             }
-            None => json(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"expected JSON {\"ip\":\"...\",\"host\":\"...\"}"}"#,
-            ),
+            None => {
+                audit::record(&remote_ip, "DELETE", "/admin/block", 400, "bad request body");
+                json(
+                    StatusCode::BAD_REQUEST,
+                    r#"{"error":"expected JSON {\"ip\":\"...\",\"host\":\"...\"}"}"#,
+                )
+            }
         },
+
+        // Return the audit log (newest first). Optional ?limit=N query param (max 1000).
+        ("GET", "/ddos-proxy/admin/audit") => {
+            let limit = req
+                .uri()
+                .query()
+                .and_then(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .find(|(k, _)| k == "limit")
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                })
+                .unwrap_or(100)
+                .min(1000);
+            let body = audit::get_recent(limit);
+            json(StatusCode::OK, &body)
+        }
 
         _ => json(StatusCode::NOT_FOUND, r#"{"error":"not found"}"#),
     }
@@ -442,6 +492,26 @@ tr:hover td{background:#1e293b}
       <tbody id="states-body"></tbody>
     </table>
   </div>
+
+  <div class="refresh-row" style="margin-top:28px">
+    <h2>Audit Log</h2>
+    <button onclick="loadAudit()">Refresh</button>
+  </div>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Time</th>
+          <th>From IP</th>
+          <th>Method</th>
+          <th>Path</th>
+          <th>Detail</th>
+          <th>Status</th>
+        </tr>
+      </thead>
+      <tbody id="audit-body"></tbody>
+    </table>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -541,8 +611,29 @@ async function refresh() {
 
 function startRefresh() {
   refresh();
+  loadAudit();
   clearInterval(refreshTimer);
-  refreshTimer = setInterval(refresh, 5000);
+  refreshTimer = setInterval(() => { refresh(); loadAudit(); }, 5000);
+}
+
+async function loadAudit() {
+  const r = await api('/ddos-proxy/admin/audit?limit=50').catch(() => null);
+  if (!r || !r.ok) return;
+  const entries = await r.json();
+  const tbody = document.getElementById('audit-body');
+  tbody.innerHTML = entries.length === 0
+    ? '<tr><td colspan="6" style="color:#475569;text-align:center;padding:24px">No audit entries yet</td></tr>'
+    : entries.map(e => {
+        const badge = e.status < 300 ? 'verified' : 'blocked';
+        return `<tr>
+          <td style="font-family:monospace">${new Date(e.timestamp_unix * 1000).toLocaleTimeString()}</td>
+          <td style="font-family:monospace">${esc(e.remote_ip)}</td>
+          <td><span class="badge ${e.method==='DELETE'?'blocked':'challenged'}">${esc(e.method)}</span></td>
+          <td style="font-family:monospace">${esc(e.path)}</td>
+          <td>${esc(e.detail)}</td>
+          <td><span class="badge ${badge}">${e.status}</span></td>
+        </tr>`;
+      }).join('');
 }
 
 async function blockIP() {
