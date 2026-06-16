@@ -22,6 +22,12 @@ pub struct Config {
     pub whitelisted_ua: Vec<String>,
     pub whitelist_rate_limit: i64,
     pub max_failed_challenges: i64,
+    /// How long an IP stays blocked after accumulating too many challenge
+    /// violations. Set via `PROXY_BLOCK_DURATION` (default `5m`). Accepts
+    /// Go-style duration strings (`5m`, `1h`, `300s`) or a bare integer of
+    /// seconds. The block is lifted automatically during the next cleanup cycle
+    /// (runs every 10 s).
+    pub block_duration: Duration,
     pub prometheus_enabled: bool,
     pub block_action: String,
     pub auto_mitigation_on_timeout: bool,
@@ -196,6 +202,7 @@ pub struct MissingBackendURL;
 #[cfg(any(test, feature = "testing"))]
 #[derive(Default)]
 pub struct TestCfgOverride {
+    pub block_duration: Option<Duration>,
     pub backend_retries: Option<u32>,
     pub backend_timeout_ms: Option<u64>,
     pub always_on: Option<bool>,
@@ -296,6 +303,9 @@ impl Config {
         let max_failed_challenges = env_nonempty("PROXY_MAX_FAILED_CHALLENGES")
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(5);
+
+        let block_duration =
+            parse_duration_env("PROXY_BLOCK_DURATION", Duration::from_secs(5 * 60));
 
         let block_action = match env::var("PROXY_BLOCK_ACTION").as_deref() {
             Ok("close") => "close".to_string(),
@@ -550,6 +560,7 @@ impl Config {
             whitelisted_ua,
             whitelist_rate_limit,
             max_failed_challenges,
+            block_duration,
             prometheus_enabled,
             block_action,
             auto_mitigation_on_timeout,
@@ -630,6 +641,7 @@ impl Config {
             whitelisted_ua: Vec::new(),
             whitelist_rate_limit: 1_000_000,
             max_failed_challenges: 100,
+            block_duration: overrides.block_duration.unwrap_or(Duration::from_secs(5 * 60)),
             prometheus_enabled: false,
             block_action: "403".to_string(),
             auto_mitigation_on_timeout: false,

@@ -78,6 +78,7 @@ The proxy is configured via environment variables.
 | `PROXY_MAX_FAILED_CHALLENGES` | `5` | Failed/unsolved challenges allowed before an IP is blocked. |
 | `PROXY_PROMETHEUS_ENABLED` | `false` | If `true`, enables the `/metrics` endpoint. |
 | `PROXY_BLOCK_ACTION` | `403` | Action when an IP is blocked (`403` or `close`). |
+| `PROXY_BLOCK_DURATION` | `5m` | How long a blocked IP stays blocked before being automatically unblocked. Accepts Go-style duration strings (`5m`, `1h`, `30s`). Set higher for sustained attacks, lower for testing. |
 | `PROXY_AUTO_MITIGATION_ON_TIMEOUT` | `false` | If `true`, enables mitigation when multiple requests time out or take too long. |
 | `PROXY_MAX_TIMEOUTS` | `5` | Number of timeouts/long requests allowed before triggering mitigation. |
 | `PROXY_TIMEOUT_THRESHOLD` | `5s` | Duration threshold to consider a request "long" (e.g. `5s`, `10s`). |
