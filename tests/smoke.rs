@@ -45,6 +45,7 @@
 /// | 32| waf         | Exempt path bypasses challenge even in always-on             |
 /// | 33| waf         | Host allowlist: unknown host blocked, allowed host passes    |
 /// | 34| proxy       | X-Ddos-Proxy-Cache: DYNAMIC for non-cacheable response       |
+/// | 35| waf         | PROXY_BLOCK_DURATION: blocked IP auto-unblocked after window |
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
@@ -1274,6 +1275,40 @@ async fn test_host_allowlist() {
         .unwrap();
     let (r2, _) = call_waf(mgr, req_good).await;
     assert_eq!(r2.status(), 200, "allowed host should be proxied");
+}
+
+/// Test 35 – `PROXY_BLOCK_DURATION`: a blocked IP is automatically unblocked
+/// after the configured window elapses and the cleanup cycle runs.
+#[tokio::test]
+async fn test_block_duration_expires() {
+    let backend = spawn_backend(|_req| async {
+        Response::builder().status(200).body(bfull("ok")).unwrap()
+    })
+    .await;
+
+    // Configure a 1 ms block window so we can expire it without a real sleep.
+    let mgr = make_waf(
+        backend,
+        TestCfgOverride {
+            block_duration: Some(Duration::from_millis(1)),
+            ..Default::default()
+        },
+    );
+
+    // Administratively block the loopback IP used by the test harness.
+    mgr.manual_block("127.0.0.1", "example.com");
+
+    // The block must be immediately visible.
+    let (r1, _) = call_waf(mgr.clone(), waf_get("/")).await;
+    assert_eq!(r1.status(), 403, "IP should be blocked before duration expires");
+
+    // Wait just long enough for the 1 ms window to elapse, then trigger cleanup.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    mgr.run_cleanup_for_test();
+
+    // After cleanup the block should be lifted and the request proxied normally.
+    let (r2, _) = call_waf(mgr.clone(), waf_get("/")).await;
+    assert_eq!(r2.status(), 200, "IP should be unblocked after PROXY_BLOCK_DURATION expires");
 }
 
 /// Test 34 – `X-Ddos-Proxy-Cache: DYNAMIC` for responses with `no-store`.

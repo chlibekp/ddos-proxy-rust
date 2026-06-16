@@ -255,6 +255,7 @@ impl Manager {
         let mitigation_end = self.mitigation_until.load(Ordering::SeqCst);
         let attack_ended = now_s > mitigation_end;
         let verify_ms = self.cfg.verify_time.as_millis() as i64;
+        let block_ms = self.cfg.block_duration.as_millis() as i64;
 
         self.timeout_count.store(0, Ordering::SeqCst);
 
@@ -290,8 +291,8 @@ impl Manager {
                 continue;
             }
 
-            // Unblock after 5 minutes.
-            if inner.blocked && now_ms - inner.blocked_at_ms > 5 * 60 * 1000 {
+            // Unblock after PROXY_BLOCK_DURATION (default 5 minutes).
+            if inner.blocked && now_ms - inner.blocked_at_ms > block_ms {
                 inner.blocked = false;
                 state.blocked_flag.store(false, Ordering::SeqCst);
                 inner.violation_count = 0;
@@ -1565,6 +1566,13 @@ impl Manager {
 
     /// Administratively unblock an IP+host, clearing violation counts.
     /// Also removes the XDP L4 block if one was active.
+    /// Run a cleanup cycle immediately. Only compiled in test/testing builds; used
+    /// by tests that need to trigger block expiry without waiting for the 10 s ticker.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn run_cleanup_for_test(&self) {
+        self.cleanup();
+    }
+
     pub fn manual_unblock(&self, ip: &str, host: &str) {
         let h = strip_port(host);
         let key = format!("{ip}|{h}");

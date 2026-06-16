@@ -630,6 +630,7 @@ mod tests {
             whitelisted_ua: vec![],
             whitelist_rate_limit: 10,
             max_failed_challenges: 5,
+            block_duration: Duration::from_secs(5 * 60),
             prometheus_enabled: false,
             block_action: "403".to_string(),
             auto_mitigation_on_timeout: false,
